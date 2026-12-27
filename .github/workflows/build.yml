@@ -10,7 +10,7 @@ jobs:
       - name: Compile
         run: |
           mkdir -p Payload/Kamera.app
-          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library -O Kamera.swift -o Payload/Kamera.app/Kamera
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios17.0 -swift-version 5 -parse-as-library -O Kamera.swift -o Payload/Kamera.app/Kamera
           cp Info.plist Payload/Kamera.app/
           zip -r Kamera.ipa Payload
       - uses: actions/upload-artifact@v4
