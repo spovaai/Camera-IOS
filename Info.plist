@@ -16,6 +16,18 @@
   <key>UILaunchScreen</key><dict/>
   <key>UIRequiresFullScreen</key><true/>
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+  <key>CFBundleIcons</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key>
+      <array>
+        <string>AppIcon60x60</string>
+      </array>
+      <key>UIPrerenderedIcon</key>
+      <true/>
+    </dict>
+  </dict>
   <key>NSCameraUsageDescription</key><string>Untuk memotret dan merekam video.</string>
   <key>NSMicrophoneUsageDescription</key><string>Untuk merekam suara video dan Live Photo.</string>
   <key>NSPhotoLibraryUsageDescription</key><string>Untuk menampilkan, memutar, dan menghapus foto serta video di galeri.</string>
