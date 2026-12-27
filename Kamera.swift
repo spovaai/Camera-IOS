@@ -808,7 +808,7 @@ final class PhotoCaptureManager: NSObject, @unchecked Sendable {
             settings.flashMode = flashMode.avMode
         }
 
-        settings.isHighResolutionPhotoEnabled = true
+        settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
 
         if photoOutput.isLivePhotoCaptureEnabled && livePhotoMode != .off && format != .raw {
@@ -1447,7 +1447,7 @@ final class CameraManager: NSObject, @unchecked Sendable {
 
         // Determine optical switch-over zoom stops relative to 1x wide lens
         var stops: [ZoomStop] = []
-        let switchOvers = device.virtualDeviceSwitchOverVideoFactors.map { CGFloat($0.doubleValue) }
+        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
 
         if device.deviceType == .builtInTripleCamera && switchOvers.count >= 2 {
             // 0.5x Ultra Wide, 1x Wide, 2x (sensor crop), 5x/4x Tele
@@ -1602,7 +1602,7 @@ final class CameraManager: NSObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }
             let wideBase: CGFloat = (device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera)
-                ? CGFloat(device.virtualDeviceSwitchOverVideoFactors.first?.doubleValue ?? 2.0)
+                ? CGFloat(device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
                 : 1.0
 
             let rawTarget = max(self.minZoomFactor, min(self.maxZoomFactor, displayFactor * wideBase))
@@ -2540,7 +2540,7 @@ struct CameraMainView: View {
         .task {
             await vm.checkPermissionsAndStart()
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background { vm.onAppBackground() }
             else if phase == .active { vm.onAppForeground() }
         }
@@ -3258,7 +3258,7 @@ struct ModeSelectorPillView: View {
                 .padding(.vertical, 5)
             }
             .background(Capsule().fill(Color.white.opacity(0.09)))
-            .onChange(of: selected) { newMode in
+            .onChange(of: selected) { _, newMode in
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                     proxy.scrollTo(newMode.id, anchor: .center)
                 }
