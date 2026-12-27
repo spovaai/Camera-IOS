@@ -24,6 +24,8 @@ struct Style {
     var tone: Double = 0      // -100...100
     var color: Double = 0     // -100...100
     var palette: Double = 100 // 0...100
+    var texture: Double = 0   // -100...100
+    var grain: Double = 0     // 0...100
 
     // nama, hangat, tint, saturasi, kontras, terang
     static let presets: [(String, Double, Double, Double, Double, Double)] = [
@@ -69,8 +71,162 @@ struct Style {
             f.power = Float(pow(2, -tone / 100 * 0.7))
             img = f.outputImage ?? img
         }
-        return img.cropped(to: input.extent)
+        if texture > 0 {
+            let f = CIFilter.unsharpMask()
+            f.inputImage = img.clampedToExtent()
+            f.radius = 2.5
+            f.intensity = Float(texture / 100 * 1.2)
+            img = f.outputImage ?? img
+        } else if texture < 0 {
+            img = img.clampedToExtent().applyingGaussianBlur(sigma: -texture / 100 * 2)
+        }
+        img = img.cropped(to: input.extent)
+        if grain > 0, let noise = CIFilter.randomGenerator().outputImage {
+            let shift = CGAffineTransform(translationX: CGFloat.random(in: -500...0), y: CGFloat.random(in: -500...0))
+            let a = CGFloat(grain / 100 * 0.35)
+            let mono = noise.transformed(by: shift).applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: a)
+            ]).cropped(to: input.extent)
+            img = mono.applyingFilter("CISoftLightBlendMode",
+                                      parameters: [kCIInputBackgroundImageKey: img]).cropped(to: input.extent)
+        }
+        return img
     }
+}
+
+enum LUT {
+    static let names = ["TANPA LOOK", "TEAL ORANGE", "FILM HANGAT", "BLEACH", "NOIR"]
+
+    static func cube(_ fn: (Float, Float, Float) -> (Float, Float, Float)) -> Data {
+        let n = 32
+        var d: [Float] = []
+        d.reserveCapacity(n * n * n * 4)
+        for b in 0..<n {
+            for g in 0..<n {
+                for r in 0..<n {
+                    let o = fn(Float(r) / 31, Float(g) / 31, Float(b) / 31)
+                    d += [min(max(o.0, 0), 1), min(max(o.1, 0), 1), min(max(o.2, 0), 1), 1]
+                }
+            }
+        }
+        return d.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    static func luma(_ r: Float, _ g: Float, _ b: Float) -> Float { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+    static func sCurve(_ x: Float) -> Float { x * x * (3 - 2 * x) }
+    static func mix(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
+
+    static let log: Data = cube { r, g, b in
+        func enc(_ v: Float) -> Float {
+            let lin: Float = v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4)
+            return 0.09 + 0.75 * log2f(1 + 40 * lin) / log2f(41)
+        }
+        let x = enc(r), y = enc(g), z = enc(b)
+        let l = luma(x, y, z)
+        return (mix(l, x, 0.85), mix(l, y, 0.85), mix(l, z, 0.85))
+    }
+
+    static let looks: [Data] = [
+        cube { r, g, b in // teal orange
+            let l = luma(r, g, b)
+            let t = sCurve(l)
+            return (mix(r, sCurve(r), 0.5) + (t - 0.4) * 0.12, mix(g, sCurve(g), 0.5),
+                    mix(b, sCurve(b), 0.5) - (t - 0.5) * 0.14)
+        },
+        cube { r, g, b in // film hangat
+            (0.04 + r * 0.95 + 0.02, 0.04 + g * 0.92, 0.05 + b * 0.84)
+        },
+        cube { r, g, b in // bleach
+            let l = luma(r, g, b)
+            return (sCurve(mix(l, r, 0.5)), sCurve(mix(l, g, 0.5)), sCurve(mix(l, b, 0.5)))
+        },
+        cube { r, g, b in // noir
+            let l = sCurve(luma(r, g, b))
+            return (l, l, l)
+        }
+    ]
+
+    static let falseColor: Data = cube { r, g, b in
+        let l = luma(r, g, b)
+        if l < 0.03 { return (0.5, 0, 0.8) }
+        if l < 0.15 { return (0, 0.2, 1) }
+        if l > 0.97 { return (1, 0, 0) }
+        if l > 0.9 { return (1, 0.9, 0) }
+        if l > 0.4 && l < 0.48 { return (0, 0.8, 0.2) }
+        if l > 0.52 && l < 0.6 { return (1, 0.5, 0.7) }
+        return (l, l, l)
+    }
+
+    static func apply(_ data: Data, to img: CIImage) -> CIImage {
+        let f = CIFilter.colorCubeWithColorSpace()
+        f.inputImage = img
+        f.cubeDimension = 32
+        f.cubeData = data
+        f.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        return f.outputImage?.cropped(to: img.extent) ?? img
+    }
+}
+
+// warna akhir yang ikut disimpan
+func grade(_ img: CIImage, _ cfg: Config) -> CIImage {
+    var out = cfg.style.apply(img)
+    if cfg.log && cfg.mode.isVideo { out = LUT.apply(LUT.log, to: out) }
+    else if cfg.look > 0 { out = LUT.apply(LUT.looks[cfg.look - 1], to: out) }
+    return out
+}
+
+// alat bantu, hanya tampil di layar
+func monitor(_ img: CIImage, _ cfg: Config) -> CIImage {
+    var out = img
+    if cfg.log && cfg.mode.isVideo && cfg.lutPreview && cfg.look > 0 {
+        out = LUT.apply(LUT.looks[cfg.look - 1], to: cfg.style.apply(cfg.source ?? img))
+    }
+    if cfg.falseColor { return LUT.apply(LUT.falseColor, to: cfg.source ?? img) }
+    let source = cfg.source ?? img
+    if cfg.zebra {
+        let th = CIFilter.colorThreshold()
+        th.inputImage = source
+        th.threshold = 0.88
+        let st = CIFilter.stripesGenerator()
+        st.color0 = CIColor.black
+        st.color1 = CIColor.white
+        st.width = Float(img.extent.width / 120)
+        if let mask = th.outputImage, let stripes = st.outputImage {
+            let rotated = stripes.transformed(by: CGAffineTransform(rotationAngle: .pi / 4)).cropped(to: img.extent)
+            let both = rotated.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: mask])
+            out = CIImage(color: CIColor.black).cropped(to: img.extent)
+                .applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: out, kCIInputMaskImageKey: both])
+        }
+    }
+    if cfg.peaking {
+        let e = CIFilter.edges()
+        e.inputImage = source
+        e.intensity = 6
+        let th = CIFilter.colorThreshold()
+        th.inputImage = e.outputImage?.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+        th.threshold = 0.25
+        if let mask = th.outputImage {
+            out = CIImage(color: CIColor.red).cropped(to: img.extent)
+                .applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: out, kCIInputMaskImageKey: mask])
+        }
+    }
+    return out.cropped(to: img.extent)
+}
+
+let shutterSpeeds: [Int32] = [24, 30, 48, 50, 60, 120, 250, 500, 1000, 2000]
+
+struct ProSettings {
+    var manual = false
+    var shutter = 2 // indeks shutterSpeeds
+    var iso: Double = 100
+    var lockWB = false
+    var kelvin: Double = 5500
+    var manualFocus = false
+    var focus: Double = 0.7
 }
 
 struct Config {
@@ -78,6 +234,14 @@ struct Config {
     var style = Style()
     var aspect = 0 // 0 = 4:3, 1 = 1:1, 2 = 16:9
     var front = false
+    var log = false
+    var look = 0
+    var lutPreview = true
+    var zebra = false
+    var peaking = false
+    var falseColor = false
+    var histogram = false
+    var source: CIImage? = nil
 }
 
 // MARK: - Helper gambar
@@ -198,6 +362,29 @@ final class Camera: NSObject, ObservableObject,
     @Published var countdown = 0
     @Published var elapsed = 0
     @Published var message = ""
+    @Published var res4K = false { didSet { reconfigure() } }
+    @Published var fps: Int32 = 30 { didSet { reconfigure() } }
+    @Published var stabil = true { didSet { reconfigure() } }
+    @Published var mirrorFront = true { didSet { reconfigure() } }
+    @Published var usePro = false { didSet { reconfigure() } }
+    @Published var pro = ProSettings() { didSet { applyPro() } }
+    @Published var log = false { didSet { sync() } }
+    @Published var look = 0 { didSet { sync() } }
+    @Published var lutPreview = true { didSet { sync() } }
+    @Published var zebra = false { didSet { sync() } }
+    @Published var peaking = false { didSet { sync() } }
+    @Published var falseColor = false { didSet { sync() } }
+    @Published var histogramOn = false { didSet { sync() } }
+    @Published var histogram: [CGFloat] = []
+    @Published var levelOn = false { didSet { updateLevel() } }
+    @Published var roll: Double = 0
+    @Published var guide = false
+    @Published var audioLevel: Double = 0
+    @Published var locked = false
+    @Published var qr = ""
+    private let metaOut = AVCaptureMetadataOutput()
+    private let levelMotion = CMMotionManager()
+    private var bursting = false
 
     let preview = MetalPreview()
     private let session = AVCaptureSession()
@@ -213,7 +400,10 @@ final class Camera: NSObject, ObservableObject,
     private let lock = NSLock()
     private var shared = Config()
     private func sync() {
-        lock.lock(); shared = Config(mode: mode, style: style, aspect: aspect, front: front); lock.unlock()
+        var c = Config(mode: mode, style: style, aspect: aspect, front: front)
+        c.log = log; c.look = look; c.lutPreview = lutPreview
+        c.zebra = zebra; c.peaking = peaking; c.falseColor = falseColor; c.histogram = histogramOn
+        lock.lock(); shared = c; lock.unlock()
     }
     private func current() -> Config { lock.lock(); defer { lock.unlock() }; return shared }
 
@@ -259,8 +449,12 @@ final class Camera: NSObject, ObservableObject,
     }
 
     func reconfigure() {
+        if recording { return }
+        sync()
         let m = mode, isFront = front
+        let want4K = res4K, rate = fps, manual = usePro, stab = stabil, mirror = mirrorFront
         zoom = 1
+        locked = false
         sessionQ.async {
             let s = self.session
             s.beginConfiguration()
@@ -271,7 +465,7 @@ final class Camera: NSObject, ObservableObject,
             var cam: AVCaptureDevice?
             if isFront {
                 cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            } else if m != .slomo && m != .pano {
+            } else if m != .slomo && m != .pano && !manual {
                 cam = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
             }
             if cam == nil {
@@ -314,6 +508,29 @@ final class Camera: NSObject, ObservableObject,
                 } else {
                     self.say("Slo-mo tidak didukung kamera ini")
                 }
+            } else if m.isVideo {
+                let w: Int32 = want4K ? 3840 : 1920
+                let h: Int32 = want4K ? 2160 : 1080
+                let f = d.formats.first { f in
+                    let dim = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                    return dim.width == w && dim.height == h &&
+                        CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+                        f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(rate) }
+                }
+                if let f = f, (try? d.lockForConfiguration()) != nil {
+                    d.activeFormat = f
+                    d.activeVideoMinFrameDuration = CMTime(value: 1, timescale: rate)
+                    d.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: rate)
+                    d.unlockForConfiguration()
+                } else {
+                    self.say("Resolusi/fps ini tidak didukung")
+                }
+            }
+
+            if m == .photo && s.canAddOutput(self.metaOut) {
+                s.addOutput(self.metaOut)
+                self.metaOut.setMetadataObjectsDelegate(self, queue: .main)
+                if self.metaOut.availableMetadataObjectTypes.contains(.qr) { self.metaOut.metadataObjectTypes = [.qr] }
             }
 
             for out in [self.videoOut as AVCaptureOutput, self.photoOut] {
@@ -321,14 +538,87 @@ final class Camera: NSObject, ObservableObject,
                     if c.isVideoOrientationSupported { c.videoOrientation = .portrait }
                     if c.isVideoMirroringSupported {
                         c.automaticallyAdjustsVideoMirroring = false
-                        c.isVideoMirrored = isFront
+                        c.isVideoMirrored = isFront && mirror
+                    }
+                    if out === self.videoOut && c.isVideoStabilizationSupported {
+                        c.preferredVideoStabilizationMode = (stab && m == .video) ? .standard : .off
                     }
                 }
             }
             s.commitConfiguration()
             if !s.isRunning { s.startRunning() }
             self.fov = Double(d.activeFormat.videoFieldOfView)
-            DispatchQueue.main.async { self.setZoom(1); self.applyEV(); self.updateTorch() }
+            DispatchQueue.main.async { self.setZoom(1); self.applyEV(); self.updateTorch(); self.applyPro() }
+        }
+    }
+
+    func applyPro() {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        defer { d.unlockForConfiguration() }
+        guard usePro else { return }
+        if pro.manual && d.isExposureModeSupported(.custom) {
+            var dur = CMTime(value: 1, timescale: shutterSpeeds[pro.shutter])
+            dur = CMTimeMaximum(dur, d.activeFormat.minExposureDuration)
+            dur = CMTimeMinimum(dur, d.activeFormat.maxExposureDuration)
+            if mode.isVideo { dur = CMTimeMinimum(dur, d.activeVideoMinFrameDuration) }
+            let iso = min(max(Float(pro.iso), d.activeFormat.minISO), d.activeFormat.maxISO)
+            d.setExposureModeCustom(duration: dur, iso: iso, completionHandler: nil)
+        } else if d.isExposureModeSupported(.continuousAutoExposure) {
+            d.exposureMode = .continuousAutoExposure
+        }
+        if pro.lockWB && d.isWhiteBalanceModeSupported(.locked) && d.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+            let t = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(pro.kelvin), tint: 0)
+            var g = d.deviceWhiteBalanceGains(for: t)
+            let maxG = d.maxWhiteBalanceGain
+            g.redGain = min(max(g.redGain, 1), maxG)
+            g.greenGain = min(max(g.greenGain, 1), maxG)
+            g.blueGain = min(max(g.blueGain, 1), maxG)
+            d.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
+        } else if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+            d.whiteBalanceMode = .continuousAutoWhiteBalance
+        }
+        if pro.manualFocus && d.isLockingFocusWithCustomLensPositionSupported {
+            d.setFocusModeLocked(lensPosition: Float(pro.focus), completionHandler: nil)
+        } else if d.isFocusModeSupported(.continuousAutoFocus) {
+            d.focusMode = .continuousAutoFocus
+        }
+    }
+
+    func updateLevel() {
+        if !levelOn { levelMotion.stopDeviceMotionUpdates(); return }
+        levelMotion.deviceMotionUpdateInterval = 0.1
+        levelMotion.startDeviceMotionUpdates(to: .main) { m, _ in
+            if let g = m?.gravity { self.roll = atan2(g.x, -g.y) * 180 / .pi }
+        }
+    }
+
+    func lockAEAF(_ p: CGPoint) {
+        focus(p)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
+            if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
+            if d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+            d.unlockForConfiguration()
+            self.locked = true
+        }
+    }
+
+    func startBurst() {
+        guard mode == .photo, !recording, !night else { return }
+        bursting = true
+        burst(1)
+    }
+    func stopBurst() -> Bool {
+        let was = bursting
+        bursting = false
+        return was
+    }
+    private func burst(_ n: Int) {
+        take(livePhoto: false) { data, _ in
+            guard let data = data else { self.bursting = false; return }
+            self.save(photo: data, pairedVideo: nil)
+            self.say("Burst \(n)")
+            if self.bursting && n < 30 { self.burst(n + 1) }
         }
     }
 
@@ -355,6 +645,8 @@ final class Camera: NSObject, ObservableObject,
     }
 
     func focus(_ p: CGPoint) { // p: 0...1 dalam koordinat layar potret
+        locked = false
+        if usePro && (pro.manual || pro.manualFocus) { return }
         guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
         let poi = CGPoint(x: p.y, y: front ? p.x : 1 - p.x)
         if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = poi; d.focusMode = .autoFocus }
@@ -445,7 +737,7 @@ final class Camera: NSObject, ObservableObject,
                 guard var img = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
                 img = normalize(img)
                 if cfg.mode == .portrait { img = portraitBlur(img, fast: false) }
-                self.saveImage(cfg.style.apply(crop(img, aspect: cfg.aspect)))
+                self.saveImage(grade(crop(img, aspect: cfg.aspect), cfg))
             }
         }
     }
@@ -474,7 +766,7 @@ final class Camera: NSObject, ObservableObject,
             lift.inputImage = avg
             lift.power = 0.8
             let out = normalize(lift.outputImage ?? avg)
-            self.saveImage(cfg.style.apply(crop(out, aspect: cfg.aspect)))
+            self.saveImage(grade(crop(out, aspect: cfg.aspect), cfg))
         }
     }
 
@@ -501,6 +793,10 @@ final class Camera: NSObject, ObservableObject,
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output == audioOut {
+            if let power = connection.audioChannels.first?.averagePowerLevel {
+                let level = Double(min(max((power + 50) / 50, 0), 1))
+                DispatchQueue.main.async { self.audioLevel = level }
+            }
             if recMode == .video, writer?.status == .writing, aIn?.isReadyForMoreMediaData == true,
                CMSampleBufferGetPresentationTimeStamp(sb) >= startTime {
                 aIn?.append(sb)
@@ -517,9 +813,13 @@ final class Camera: NSObject, ObservableObject,
         if wantRecord { record(raw, at: time, cfg: cfg) }
 
         if cfg.mode == .slomo && frameCount % 4 != 0 { return }
+        if cfg.mode.isVideo && raw.extent.height > 3000 && frameCount % 2 != 0 { return }
         var img = cfg.mode.isVideo ? raw : crop(raw, aspect: cfg.aspect)
         if cfg.mode == .portrait { img = portraitBlur(img, fast: true) }
-        img = cfg.style.apply(img)
+        var view = cfg
+        view.source = img
+        if cfg.histogram && frameCount % 8 == 0 { updateHistogram(img) }
+        img = monitor(grade(img, cfg), view)
         DispatchQueue.main.async { self.preview.image = img; self.preview.draw() }
     }
 
@@ -537,7 +837,7 @@ final class Camera: NSObject, ObservableObject,
         var out: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
         guard let buf = out else { return }
-        gpu.render(cfg.style.apply(raw), to: buf)
+        gpu.render(grade(raw, cfg), to: buf)
         ad.append(buf, withPresentationTime: stamp)
         if recMode == .timelapse { lastLapse = time; lapseCount += 1 }
     }
@@ -546,7 +846,7 @@ final class Camera: NSObject, ObservableObject,
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
         guard let w = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return }
         let v = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: Int(size.width),
             AVVideoHeightKey: Int(size.height)
         ])
@@ -582,6 +882,23 @@ final class Camera: NSObject, ObservableObject,
                 PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: w.outputURL, options: nil)
             }) { ok, _ in self.say(ok ? "Video tersimpan" : "Gagal menyimpan video") }
         }
+    }
+
+    private func updateHistogram(_ img: CIImage) {
+        let s = 64 / img.extent.width
+        let small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let w = 64, h = max(1, Int(small.extent.height))
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        gpu.render(small, toBitmap: &px, rowBytes: w * 4, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                   format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        var bins = [CGFloat](repeating: 0, count: 32)
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let l = (Int(px[i]) * 54 + Int(px[i + 1]) * 183 + Int(px[i + 2]) * 19) / 256
+            bins[min(l / 8, 31)] += 1
+        }
+        let top = max(bins.max() ?? 1, 1)
+        let result = bins.map { $0 / top }
+        DispatchQueue.main.async { self.histogram = result }
     }
 
     // MARK: pano
@@ -620,23 +937,35 @@ final class Camera: NSObject, ObservableObject,
             x += s.extent.width
         }
         panoStrips = []
-        saveImage(current().style.apply(result))
+        saveImage(grade(result, current()))
     }
 }
 
 // MARK: - UI
 
-enum Sheet { case none, panel, styles, exposure }
+enum Sheet { case none, panel, styles, exposure, pro }
+
+extension Camera: AVCaptureMetadataOutputObjectsDelegate {
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        guard let code = objects.first as? AVMetadataMachineReadableCodeObject, let text = code.stringValue, text != qr else { return }
+        qr = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { if self.qr == text { self.qr = "" } }
+    }
+}
 
 struct ContentView: View {
     @StateObject private var cam = Camera()
     @State private var sheet: Sheet = .none
+    @State private var touchStart: Date?
+    @State private var holdTimer: Timer?
+    @State private var holding = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 10) {
                 topBar
+                if cam.mode.isVideo { videoBar }
                 viewfinder
                 bottom
             }
@@ -658,6 +987,10 @@ struct ContentView: View {
                     .monospacedDigit().padding(4).background(Color.red).cornerRadius(5)
             }
             Spacer()
+            Button { sheet = sheet == .pro ? .none : .pro } label: {
+                Text("PRO").font(.system(size: 12, weight: .heavy))
+                    .foregroundColor(sheet == .pro || cam.usePro ? .yellow : .white)
+            }
             Button { sheet = sheet == .styles ? .none : .styles } label: { icon("circle.grid.3x3.fill", cam.style.preset != 0) }
             Button { sheet = sheet == .panel ? .none : .panel } label: { icon("chevron.up.circle", sheet == .panel) }
         }
@@ -675,10 +1008,16 @@ struct ContentView: View {
                 PreviewView(view: cam.preview)
                 grid.allowsHitTesting(false)
                 Color.clear.contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-                        if sheet == .panel { sheet = .none; return }
-                        cam.focus(CGPoint(x: v.location.x / geo.size.width, y: v.location.y / geo.size.height))
-                    })
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { _ in if touchStart == nil { touchStart = Date() } }
+                        .onEnded { v in
+                            let long = Date().timeIntervalSince(touchStart ?? Date()) > 0.6
+                            touchStart = nil
+                            if sheet == .panel { sheet = .none; return }
+                            let p = CGPoint(x: v.location.x / geo.size.width, y: v.location.y / geo.size.height)
+                            if long { cam.lockAEAF(p) } else { cam.focus(p) }
+                        })
+                Monitors(cam: cam).allowsHitTesting(false)
                 overlay
             }
         }
@@ -708,6 +1047,15 @@ struct ContentView: View {
             if !cam.message.isEmpty {
                 Text(cam.message).font(.footnote).padding(8).background(.ultraThinMaterial).cornerRadius(10)
             }
+            if cam.locked { Text("AE/AF TERKUNCI").font(.caption.bold()).foregroundColor(.black).padding(4).background(Color.yellow).cornerRadius(4) }
+            if !cam.qr.isEmpty {
+                Button {
+                    if let u = URL(string: cam.qr), u.scheme?.hasPrefix("http") == true { UIApplication.shared.open(u) }
+                    else { UIPasteboard.general.string = cam.qr; cam.say("Teks QR disalin") }
+                } label: {
+                    Text(cam.qr).lineLimit(1).font(.footnote).foregroundColor(.black).padding(8).background(Color.yellow).cornerRadius(10)
+                }
+            }
             Spacer()
             if cam.countdown > 0 { Text("\(cam.countdown)").font(.system(size: 90, weight: .thin)) }
             Spacer()
@@ -736,6 +1084,7 @@ struct ContentView: View {
             StyleEditor(cam: cam) { sheet = .none }
         } else {
             VStack(spacing: 14) {
+                if sheet == .pro { ProSheet(cam: cam) }
                 if sheet == .exposure {
                     HStack {
                         Text(String(format: "%.1f EV", cam.ev)).font(.footnote).foregroundColor(.yellow).frame(width: 60)
@@ -772,19 +1121,55 @@ struct ContentView: View {
                 if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) }
             } label: { round("photo.on.rectangle") }
             Spacer()
-            Button { cam.shutter() } label: {
-                ZStack {
-                    Circle().stroke(Color.white, lineWidth: 4).frame(width: 74, height: 74)
-                    RoundedRectangle(cornerRadius: cam.recording ? 7 : 31)
-                        .fill(cam.mode.isVideo ? Color.red : Color.white)
-                        .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
-                }
-            }
+            shutterButton
             Spacer()
             Button { if !cam.recording { cam.front.toggle() } } label: { round("arrow.triangle.2.circlepath") }
         }
         .padding(.horizontal, 30)
         .padding(.bottom, 8)
+    }
+
+    var shutterButton: some View {
+        ZStack {
+            Circle().stroke(Color.white, lineWidth: 4).frame(width: 74, height: 74)
+            RoundedRectangle(cornerRadius: cam.recording ? 7 : 31)
+                .fill(cam.mode.isVideo ? Color.red : Color.white)
+                .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
+        }
+        .contentShape(Circle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { _ in
+                if holding { return }
+                holding = true
+                holdTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { _ in cam.startBurst() }
+            }
+            .onEnded { _ in
+                holding = false
+                holdTimer?.invalidate()
+                if !cam.stopBurst() { cam.shutter() }
+            })
+    }
+
+    var videoBar: some View {
+        HStack(spacing: 8) {
+            if cam.mode != .slomo {
+                chip(cam.res4K ? "4K" : "1080p", cam.res4K) { cam.res4K.toggle() }
+                chip("\(cam.fps) fps", cam.fps != 30) { cam.fps = cam.fps == 24 ? 30 : (cam.fps == 30 ? 60 : 24) }
+            }
+            chip("LOG", cam.log) { cam.log.toggle() }
+            chip("STABIL", cam.stabil) { cam.stabil.toggle() }
+            chip("2.39:1", cam.guide) { cam.guide.toggle() }
+        }
+        .disabled(cam.recording)
+    }
+
+    func chip(_ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundColor(on ? .black : .white)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .background(Capsule().fill(on ? Color.yellow : Color.white.opacity(0.14)))
+        }
     }
 
     func round(_ name: String) -> some View {
@@ -841,6 +1226,12 @@ struct StyleEditor: View {
                 Button { cam.style = Style() } label: { circle("arrow.counterclockwise") }
             }.padding(.horizontal, 24)
             Slider(value: $cam.style.palette, in: 0...100).tint(.pink).frame(width: 180)
+            HStack {
+                Text("TEXTURE").font(.caption2)
+                Slider(value: $cam.style.texture, in: -100...100).tint(.white)
+                Text("GRAIN").font(.caption2)
+                Slider(value: $cam.style.grain, in: 0...100).tint(.white)
+            }.padding(.horizontal)
             Button { cam.shutter() } label: {
                 Circle().fill(Color.white).frame(width: 52, height: 52)
             }.padding(.bottom, 4)
@@ -894,5 +1285,103 @@ struct StyleEditor: View {
     func circle(_ name: String) -> some View {
         Image(systemName: name).foregroundColor(.white).frame(width: 46, height: 46)
             .background(Circle().fill(Color.white.opacity(0.12)))
+    }
+}
+
+struct Monitors: View {
+    @ObservedObject var cam: Camera
+
+    var body: some View {
+        ZStack {
+            if cam.guide {
+                GeometryReader { g in
+                    let h = min(g.size.width / 2.39, g.size.height)
+                    Rectangle().stroke(Color.white, lineWidth: 1).frame(width: g.size.width, height: h)
+                        .position(x: g.size.width / 2, y: g.size.height / 2)
+                }
+            }
+            if cam.levelOn {
+                Rectangle().fill(abs(cam.roll) < 1 ? Color.yellow : Color.white)
+                    .frame(width: 140, height: 2).rotationEffect(.degrees(-cam.roll))
+            }
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom) {
+                    if cam.histogramOn { histogramView }
+                    Spacer()
+                    if cam.mode == .video { meter }
+                }
+            }.padding(.horizontal, 10).padding(.bottom, 60)
+        }
+    }
+
+    var histogramView: some View {
+        HStack(alignment: .bottom, spacing: 1) {
+            ForEach(cam.histogram.indices, id: \.self) { i in
+                Rectangle().fill(Color.white).frame(width: 2, height: max(1, cam.histogram[i] * 46))
+            }
+        }
+        .padding(4).background(Color.black.opacity(0.5)).cornerRadius(4)
+    }
+
+    var meter: some View {
+        ZStack(alignment: .bottom) {
+            Capsule().fill(Color.black.opacity(0.5)).frame(width: 6, height: 60)
+            Capsule().fill(cam.audioLevel > 0.9 ? Color.red : Color.green)
+                .frame(width: 6, height: CGFloat(cam.audioLevel) * 60)
+        }
+    }
+}
+
+struct ProSheet: View {
+    @ObservedObject var cam: Camera
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                Toggle("Kontrol manual (lensa 1x)", isOn: $cam.usePro)
+                if cam.usePro { manualControls }
+                lookPicker
+                tools
+            }
+            .font(.footnote)
+            .tint(.yellow)
+            .padding(.horizontal)
+        }
+        .frame(height: 210)
+    }
+
+    var manualControls: some View {
+        VStack(spacing: 8) {
+            Toggle("Shutter 1/\(shutterSpeeds[cam.pro.shutter])  ISO \(Int(cam.pro.iso))", isOn: $cam.pro.manual)
+            if cam.pro.manual {
+                Stepper("Ganti shutter", value: $cam.pro.shutter, in: 0...(shutterSpeeds.count - 1))
+                Slider(value: $cam.pro.iso, in: 32...1600)
+            }
+            Toggle("White balance \(Int(cam.pro.kelvin))K", isOn: $cam.pro.lockWB)
+            if cam.pro.lockWB { Slider(value: $cam.pro.kelvin, in: 2500...8000) }
+            Toggle("Fokus manual", isOn: $cam.pro.manualFocus)
+            if cam.pro.manualFocus { Slider(value: $cam.pro.focus, in: 0...1) }
+        }
+    }
+
+    var lookPicker: some View {
+        VStack(spacing: 8) {
+            Picker("Look", selection: $cam.look) {
+                ForEach(LUT.names.indices, id: \.self) { Text(LUT.names[$0]).tag($0) }
+            }.pickerStyle(.menu)
+            Toggle("Pratinjau look saat LOG", isOn: $cam.lutPreview)
+        }
+    }
+
+    var tools: some View {
+        VStack(spacing: 8) {
+            Toggle("Histogram", isOn: $cam.histogramOn)
+            Toggle("Zebra", isOn: $cam.zebra)
+            Toggle("Focus peaking", isOn: $cam.peaking)
+            Toggle("False color", isOn: $cam.falseColor)
+            Toggle("Level horizon", isOn: $cam.levelOn)
+            Toggle("Mirror kamera depan", isOn: $cam.mirrorFront)
+        }
     }
 }
