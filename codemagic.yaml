@@ -1,0 +1,19 @@
+workflows:
+  kamera-ios:
+    name: Build Kamera IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+    scripts:
+      - name: Compile & Package IPA
+        script: |
+          mkdir -p Payload/Kamera.app
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios17.0 -swift-version 5 -parse-as-library -O Kamera.swift -o Payload/Kamera.app/Kamera
+          sips -s format png -z 120 120 1798376628111.jpg --out Payload/Kamera.app/AppIcon60x60@2x.png
+          sips -s format png -z 180 180 1798376628111.jpg --out Payload/Kamera.app/AppIcon60x60@3x.png
+          cp Info.plist Payload/Kamera.app/
+          zip -r Kamera.ipa Payload
+    artifacts:
+      - Kamera.ipa
+      
