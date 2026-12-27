@@ -2,7 +2,7 @@
 //  Kamera.swift
 //  Native iOS Camera Application (iPhone 16–18 Pro Max Inspired)
 //
-//  Deployment Target: iOS 17.0+ (Swift 5.9+ / Xcode 15+)
+//  Deployment Target: iOS 16.0+ (Swift 5.9+ / Xcode 15+)
 //  Frameworks: SwiftUI, AVFoundation, Photos, CoreImage, Vision, CoreMotion, UIKit, AVKit
 //
 //  Required Info.plist Keys:
@@ -818,8 +818,12 @@ final class PhotoCaptureManager: NSObject, @unchecked Sendable {
         }
 
         if let connection = photoOutput.connection(with: .video) {
-            if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+            if #available(iOS 17.0, *) {
+                if connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
+                }
+            } else if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
             }
             if isFrontCamera && connection.isVideoMirroringSupported {
                 connection.isVideoMirrored = mirrorFront
@@ -1005,8 +1009,12 @@ final class VideoRecordingManager: NSObject, @unchecked Sendable {
 
     func configureMovieOutput(stabilizationEnabled: Bool, actionMode: Bool) {
         if let connection = movieOutput.connection(with: .video) {
-            if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+            if #available(iOS 17.0, *) {
+                if connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
+                }
+            } else if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
             }
             if connection.isVideoStabilizationSupported {
                 if actionMode {
@@ -1024,8 +1032,12 @@ final class VideoRecordingManager: NSObject, @unchecked Sendable {
         guard !movieOutput.isRecording else { return }
 
         if let connection = movieOutput.connection(with: .video) {
-            if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+            if #available(iOS 17.0, *) {
+                if connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
+                }
+            } else if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
             }
             if isFrontCamera && connection.isVideoMirroringSupported {
                 connection.isVideoMirrored = mirrorFront
@@ -1417,8 +1429,14 @@ final class CameraManager: NSObject, @unchecked Sendable {
         videoDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
         if session.canAddOutput(videoDataOutput) {
             session.addOutput(videoDataOutput)
-            if let conn = videoDataOutput.connection(with: .video), conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
+            if let conn = videoDataOutput.connection(with: .video) {
+                if #available(iOS 17.0, *) {
+                    if conn.isVideoRotationAngleSupported(90) {
+                        conn.videoRotationAngle = 90
+                    }
+                } else if conn.isVideoOrientationSupported {
+                    conn.videoOrientation = .portrait
+                }
             }
         }
     }
@@ -1765,8 +1783,14 @@ struct CameraPreview: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewUIView, context: Context) {
         uiView.previewLayer.session = session
-        if let conn = uiView.previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
-            conn.videoRotationAngle = 90
+        if let conn = uiView.previewLayer.connection {
+            if #available(iOS 17.0, *) {
+                if conn.isVideoRotationAngleSupported(90) {
+                    conn.videoRotationAngle = 90
+                }
+            } else if conn.isVideoOrientationSupported {
+                conn.videoOrientation = .portrait
+            }
         }
     }
 
@@ -2516,7 +2540,7 @@ struct CameraMainView: View {
         .task {
             await vm.checkPermissionsAndStart()
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { phase in
             if phase == .background { vm.onAppBackground() }
             else if phase == .active { vm.onAppForeground() }
         }
@@ -2579,7 +2603,7 @@ struct CameraMainView: View {
 
             // SHUTTER + BOTTOM BAR OR STYLES STUDIO PAD
             if vm.showStylesStudio {
-                PhotographicStylesStudioBar(vm: vm)
+                PhotographicStylesStudioBar(vm: vm, settings: vm.settings)
                     .padding(.top, 12)
                     .padding(.bottom, 16)
             } else {
@@ -3234,7 +3258,7 @@ struct ModeSelectorPillView: View {
                 .padding(.vertical, 5)
             }
             .background(Capsule().fill(Color.white.opacity(0.09)))
-            .onChange(of: selected) { _, newMode in
+            .onChange(of: selected) { newMode in
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                     proxy.scrollTo(newMode.id, anchor: .center)
                 }
@@ -3479,6 +3503,7 @@ struct CameraControlsDrawer: View {
 
 struct PhotographicStylesStudioBar: View {
     @ObservedObject var vm: CameraViewModel
+    @ObservedObject var settings: CameraSettings
 
     var body: some View {
         VStack(spacing: 12) {
@@ -3528,8 +3553,8 @@ struct PhotographicStylesStudioBar: View {
 
                 // 2D Tone / Color interactive dot-grid control pad
                 StyleControlPadView(
-                    tone: $vm.settings.styleConfig.tone,
-                    color: $vm.settings.styleConfig.color
+                    tone: $settings.styleConfig.tone,
+                    color: $settings.styleConfig.color
                 ) {
                     vm.syncFilteredPreviewFlag()
                 }
@@ -3553,7 +3578,7 @@ struct PhotographicStylesStudioBar: View {
                 Text("INTENSITY")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.white.opacity(0.7))
-                Slider(value: $vm.settings.styleConfig.intensity, in: 0...100) { _ in
+                Slider(value: $settings.styleConfig.intensity, in: 0...100) { _ in
                     vm.syncFilteredPreviewFlag()
                 }
                 .tint(.white)
@@ -3848,11 +3873,19 @@ struct PhotoLibraryView: View {
         NavigationStack {
             ScrollView {
                 if vm.galleryItems.isEmpty {
-                    ContentUnavailableView(
-                        "Galeri Kosong",
-                        systemImage: "photo.on.rectangle.angled",
-                        description: Text("Ambil foto atau rekam video untuk melihat hasilnya di sini.")
-                    )
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 46))
+                            .foregroundColor(.white.opacity(0.45))
+                        Text("Galeri Kosong")
+                            .font(.headline)
+                            .foregroundColor(.white)
+                        Text("Ambil foto atau rekam video untuk melihat hasilnya di sini.")
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.65))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    }
                     .padding(.top, 80)
                 } else {
                     LazyVGrid(columns: grid, spacing: 2) {
