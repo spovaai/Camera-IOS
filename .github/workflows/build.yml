@@ -7,10 +7,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile
+      - name: Build
         run: |
           mkdir -p Payload/Kamera.app
-          xcrun -sdk iphoneos swiftc -target arm64-apple-ios17.0 -swift-version 5 -parse-as-library -O Kamera.swift -o Payload/Kamera.app/Kamera
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios17.0 -swift-version 5 -parse-as-library -module-name Kamera -O Sources/*.swift -o Payload/Kamera.app/Kamera
           sips -s format png -z 120 120 1798376628111.jpg --out Payload/Kamera.app/AppIcon60x60@2x.png
           sips -s format png -z 180 180 1798376628111.jpg --out Payload/Kamera.app/AppIcon60x60@3x.png
           cp Info.plist Payload/Kamera.app/
